@@ -1,0 +1,203 @@
+"""The measurement instrument itself.
+
+If the validator misclassifies, every number the experiment reports is
+wrong in a way that looks authoritative - which is the exact failure this
+project exists to catch. So the classifier is tested against
+hand-written tests whose correct classification is known by construction,
+with no model in the loop.
+"""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from verdict.oracle import corpus
+from verdict.oracle.validate import Outcome, validate
+
+
+def _run(cwd: Path, *args: str) -> None:
+    subprocess.run(args, cwd=str(cwd), check=True, capture_output=True)
+
+
+@pytest.fixture
+def fixed_repo(tmp_path: Path) -> Path:
+    """A repo with a real bug, then a commit that fixes it and tests it."""
+    root = tmp_path / "proj"
+    root.mkdir()
+    _run(root, "git", "init", "-q", "-b", "main")
+    _run(root, "git", "config", "user.email", "t@example.com")
+    _run(root, "git", "config", "user.name", "T")
+    _run(root, "git", "config", "commit.gpgsign", "false")
+
+    (root / "discount.py").write_text(
+        "def apply(total, percent):\n"
+        "    return total - (total * percent / 100)\n",
+        encoding="utf-8",
+    )
+    tests = root / "tests"
+    tests.mkdir()
+    (tests / "test_discount.py").write_text(
+        "from discount import apply\n\n\ndef test_basic():\n    assert apply(200, 10) == 180\n",
+        encoding="utf-8",
+    )
+    _run(root, "git", "add", "-A")
+    _run(root, "git", "commit", "-q", "-m", "initial discount support")
+
+    # The bug: percentages above 100 produce a negative total.
+    (root / "discount.py").write_text(
+        "def apply(total, percent):\n"
+        "    percent = max(0, min(100, percent))\n"
+        "    return total - (total * percent / 100)\n",
+        encoding="utf-8",
+    )
+    (tests / "test_discount.py").write_text(
+        "from discount import apply\n\n\n"
+        "def test_basic():\n    assert apply(200, 10) == 180\n\n\n"
+        "def test_clamps():\n    assert apply(50, 150) == 0\n",
+        encoding="utf-8",
+    )
+    _run(root, "git", "add", "-A")
+    _run(root, "git", "commit", "-q", "-m", "fix: clamp discount percent to 0-100")
+    return root
+
+
+@pytest.fixture
+def task(fixed_repo: Path) -> corpus.Task:
+    tasks = corpus.mine(fixed_repo, limit=5)
+    assert tasks, "the fix commit should be mineable"
+    return tasks[0]
+
+
+# --- mining ----------------------------------------------------------------
+
+
+def test_mining_finds_the_fix_commit(task: corpus.Task):
+    assert task.subject.startswith("fix:")
+    assert task.source_files == ["discount.py"]
+    assert task.test_files == ["tests/test_discount.py"]
+
+
+def test_mining_separates_source_from_tests(task: corpus.Task):
+    assert not any("test" in path for path in task.source_files), (
+        "the human's test must never end up in the source set - it would be "
+        "applied as part of the fix and make every witness look admitted"
+    )
+
+
+def test_statement_never_contains_the_fix(task: corpus.Task):
+    statement = task.statement
+    assert "max(0, min(100" not in statement, "the statement must not leak the implementation"
+    assert "clamp" in statement.lower()
+
+
+def test_mining_skips_noise_commits(fixed_repo: Path):
+    (fixed_repo / "discount.py").write_text(
+        "def apply(total, percent):\n"
+        "    percent = max(0, min(100, percent))\n"
+        "    return total - (total * percent / 100)\n\n"
+        "# formatting only\n",
+        encoding="utf-8",
+    )
+    (fixed_repo / "tests" / "test_discount.py").write_text(
+        (fixed_repo / "tests" / "test_discount.py").read_text(encoding="utf-8") + "\n",
+        encoding="utf-8",
+    )
+    _run(fixed_repo, "git", "add", "-A")
+    _run(fixed_repo, "git", "commit", "-q", "-m", "bump version to 1.2.0")
+
+    subjects = [t.subject for t in corpus.mine(fixed_repo, limit=10)]
+    assert not any("bump" in s for s in subjects)
+
+
+# --- classification --------------------------------------------------------
+
+
+def test_a_real_witness_is_admitted(task: corpus.Task):
+    """Fails on the broken code, passes once clamping lands."""
+    witness = "from discount import apply\n\n\ndef test_witness():\n    assert apply(50, 150) == 0\n"
+    result = validate(task, witness)
+
+    assert result.outcome is Outcome.ADMITTED, result.detail
+    assert result.pre_passed is False
+    assert result.post_passed is True
+
+
+def test_a_test_that_passes_either_way_is_vacuous(task: corpus.Task):
+    """The coverage-driven failure mode: it executes the code and proves nothing."""
+    witness = "from discount import apply\n\n\ndef test_witness():\n    assert apply(200, 10) == 180\n"
+    result = validate(task, witness)
+
+    assert result.outcome is Outcome.VACUOUS, result.detail
+
+
+def test_a_test_that_never_passes_is_broken(task: corpus.Task):
+    witness = "from discount import apply\n\n\ndef test_witness():\n    assert apply(50, 150) == 999\n"
+    result = validate(task, witness)
+
+    assert result.outcome is Outcome.BROKEN, result.detail
+
+
+def test_an_uncompilable_test_is_broken_not_admitted(task: corpus.Task):
+    """A test that errors fails both runs - it must never read as a witness."""
+    result = validate(task, "def test_witness(:\n    pass\n")
+
+    assert result.outcome is Outcome.BROKEN
+    assert result.outcome is not Outcome.ADMITTED
+
+
+def test_validation_leaves_no_worktree_behind(task: corpus.Task):
+    witness = "from discount import apply\n\n\ndef test_witness():\n    assert apply(50, 150) == 0\n"
+    validate(task, witness)
+
+    listed = subprocess.run(
+        ["git", "worktree", "list"], cwd=task.repo, capture_output=True, text=True
+    ).stdout
+    assert "verdict-oracle" not in listed, "sandboxes must be cleaned up"
+
+
+def test_the_human_test_is_never_applied(task: corpus.Task):
+    """The fix must bring in source only.
+
+    If the human's test file came along, a witness that merely imports the
+    module would ride on their assertions and score as admitted.
+    """
+    witness = (
+        "import pathlib\n\n\n"
+        "def test_witness():\n"
+        "    body = pathlib.Path('tests/test_discount.py').read_text()\n"
+        "    assert 'test_clamps' in body\n"
+    )
+    result = validate(task, witness)
+
+    assert result.outcome is Outcome.BROKEN, (
+        "the human's post-fix test must not be present in either run"
+    )
+
+
+def test_infrastructure_failure_is_error_not_a_verdict(task: corpus.Task, monkeypatch):
+    """A broken harness must never look like a decisive result.
+
+    If pytest is missing from the interpreter, every task would otherwise
+    classify as BROKEN and the experiment would report a 0% admission
+    rate - a confident, wrong, and entirely mechanical lie.
+    """
+    from verdict.oracle import validate as validate_mod
+
+    def no_pytest(worktree, test_rel):
+        return False, "No module named pytest", False
+
+    monkeypatch.setattr(validate_mod, "_run_pytest", no_pytest)
+    result = validate_mod.validate(task, "def test_x():\n    assert True\n")
+
+    assert result.outcome is Outcome.ERROR
+    assert "harness failed" in result.detail
+
+
+def test_a_missing_runner_is_detected_from_real_output(task: corpus.Task):
+    """The infrastructure signature is matched against actual runner output."""
+    from verdict.oracle.validate import INFRA_FAILURE
+
+    assert any(sig in "ERROR: No module named pytest".lower() for sig in INFRA_FAILURE)

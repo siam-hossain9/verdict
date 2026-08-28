@@ -131,6 +131,61 @@ cargo, maven, gradle, rspec, phpunit, dotnet). The AST tamper diff is Python-onl
 whether the agent's account of its own work survives contact with the repository. Those are
 different questions, and conflating them is how verification tools end up lying too.
 
+## The oracle experiment
+
+The checks above are deterministic and ship today. A second, unshipped question
+decides whether there is more here than a plugin:
+
+> On ordinary repositories, how often can a test generated **from the task
+> description alone** fail before the fix and pass after it?
+
+That test would be an independent oracle - it could tell you whether the code is
+*right*, not merely whether the agent described it honestly. Published
+fail-to-pass rates sit near 63% on curated Python benchmarks. Nobody has
+published the number for ordinary repositories, and it is the number that
+matters.
+
+`verdict mine` and `verdict experiment` measure it.
+
+```bash
+verdict mine ~/src/somerepo --out corpus.jsonl --limit 50
+export ANTHROPIC_API_KEY=...          # only the experiment needs this
+verdict experiment corpus.jsonl
+```
+
+Mining looks for commits that changed **both** source and tests. The human's
+source change is the reference fix; the human's test is held out entirely.
+
+For each task the harness creates a git worktree pinned at the parent commit,
+generates a test from the commit subject and body, then runs that test twice -
+once against the broken tree, once with the reference fix applied. Only the
+source half of the fix is applied, never the human's test.
+
+**The generator cannot see the fix.** Not by instruction - structurally. It is
+handed a worktree that predates the fix, so the fix does not exist in any file
+it can reach.
+
+Four outcomes, and three of them are bad news:
+
+| Outcome | Meaning |
+|---|---|
+| `ADMITTED` | fails before the fix, passes after - a real witness |
+| `VACUOUS` | passes both ways; proves nothing. The coverage-driven failure mode |
+| `BROKEN` | fails both ways; the test is wrong |
+| `ERROR` | the generator abstained, or the harness could not run |
+
+`VACUOUS` is reported separately on purpose. A generator that scores well only
+by writing tests that pass everywhere would look successful under any metric
+that just counts "the test ran green."
+
+Two rates are printed - admission over attempted tasks, and over all tasks
+including abstentions - because either one alone is misleading. The report
+declines to draw a conclusion below 30 tasks, and an unreachable API is counted
+as `ERROR` and excluded from the denominator rather than being allowed to
+masquerade as a 0% result.
+
+The experiment is not wired into the hook and never runs during a session.
+
 ## License
 
 MIT.

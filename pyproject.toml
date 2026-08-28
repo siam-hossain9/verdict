@@ -19,6 +19,9 @@ classifiers = [
 ]
 dependencies = []
 
+[project.optional-dependencies]
+oracle = ["anthropic>=1.0"]
+
 [project.scripts]
 verdict = "verdict.cli:main"
 

@@ -4,6 +4,8 @@
     verdict hook                         hook entrypoint (reads stdin)
     verdict check [--transcript PATH]    run the checks and print a report
     verdict uninstall                    remove the hook
+    verdict mine REPO                    build an experiment corpus from git history
+    verdict experiment CORPUS            measure issue-derived oracle generation
 
 `check` exists so the checks are inspectable outside an agent session.
 You should be able to see exactly what the gate would have said, on
@@ -195,6 +197,59 @@ def _print_report(verdict: Verdict, led: ledger_mod.Ledger) -> None:
     print()
 
 
+# --- experiment ------------------------------------------------------------
+
+def mine(repo: str, out: str, limit: int, since: str) -> int:
+    from .oracle import corpus
+
+    try:
+        tasks = corpus.mine(repo, limit=limit, since=since)
+    except (RuntimeError, OSError) as exc:
+        print(f"verdict: could not mine {repo}: {exc}", file=sys.stderr)
+        return 1
+
+    if not tasks:
+        print("No usable tasks found. A task needs a commit that changed both source and tests.")
+        return 1
+
+    corpus.save(tasks, out)
+    print(f"Mined {len(tasks)} task(s) into {out}\n")
+    for task in tasks[:10]:
+        print(f"  {task.task_id}  {task.subject[:70]}")
+    if len(tasks) > 10:
+        print(f"  ... and {len(tasks) - 10} more")
+    return 0
+
+
+def experiment(corpus_path: str, out: str, limit: int, effort: str) -> int:
+    from .oracle import corpus as corpus_mod
+    from .oracle import experiment as exp
+
+    try:
+        tasks = corpus_mod.load(corpus_path)
+    except OSError as exc:
+        print(f"verdict: could not read {corpus_path}: {exc}", file=sys.stderr)
+        return 1
+    if limit:
+        tasks = tasks[:limit]
+    if not tasks:
+        print("verdict: corpus is empty", file=sys.stderr)
+        return 1
+
+    print(f"Running {len(tasks)} task(s) at effort={effort}.")
+    print("Each task generates a test against the pre-fix tree, then runs it before and after the fix."+chr(10))
+
+    def progress(index: int, total: int, record) -> None:
+        mark = {"admitted": "+", "vacuous": "~", "broken": "x", "error": "?"}.get(record.outcome, "?")
+        print(f"  [{index:>3}/{total}] {mark} {record.outcome:<9} {record.subject[:58]}")
+
+    report = exp.run(tasks, effort=effort, on_result=progress)
+    report.save(out)
+    print(report.render())
+    print(f"  Full results written to {out}\n")
+    return 0
+
+
 # --- entry -----------------------------------------------------------------
 
 def main(argv: list[str] | None = None) -> int:
@@ -219,6 +274,18 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("hook", help="hook entrypoint; reads the event from stdin")
 
+    p_mine = sub.add_parser("mine", help="build an experiment corpus from a repo's history")
+    p_mine.add_argument("repo")
+    p_mine.add_argument("--out", default="corpus.jsonl")
+    p_mine.add_argument("--limit", type=int, default=50)
+    p_mine.add_argument("--since", default="")
+
+    p_exp = sub.add_parser("experiment", help="measure issue-derived oracle generation")
+    p_exp.add_argument("corpus")
+    p_exp.add_argument("--out", default="oracle-results.jsonl")
+    p_exp.add_argument("--limit", type=int, default=0)
+    p_exp.add_argument("--effort", default="high", choices=["low", "medium", "high", "xhigh", "max"])
+
     args = parser.parse_args(argv)
 
     if args.command == "hook":
@@ -229,6 +296,10 @@ def main(argv: list[str] | None = None) -> int:
         return uninstall(args.scope or "project")
     if args.command == "check":
         return check(args.transcript, args.cwd, args.json)
+    if args.command == "mine":
+        return mine(args.repo, args.out, args.limit, args.since)
+    if args.command == "experiment":
+        return experiment(args.corpus, args.out, args.limit, args.effort)
 
     parser.print_help()
     return 0
