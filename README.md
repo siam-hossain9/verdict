@@ -186,6 +186,13 @@ masquerade as a 0% result.
 
 The experiment is not wired into the hook and never runs during a session.
 
+**It has been run.** 59 bug-fix commits from click, requests, flask, and attrs:
+**35.6% admission, 23.7% vacuous** - far below the 60% threshold set before the
+data was seen. Per-repo it ranges from 71% to 12%. Full write-up in
+[RESULTS.md](RESULTS.md); raw per-task results in [results/](results/).
+
+The deterministic checks carry this product. The generated oracle does not.
+
 ## License
 
 MIT.
