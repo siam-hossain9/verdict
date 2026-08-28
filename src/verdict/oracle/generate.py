@@ -131,16 +131,31 @@ def build_context(tree: Path, task: Task) -> str:
 
 
 _FENCE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL)
+_DEF_TEST = re.compile(r"^\s*(?:async\s+)?def\s+test\w*\s*\(", re.MULTILINE)
 
 
 def _extract(text: str) -> tuple[str, str]:
-    """(test_source, abstain_reason)."""
+    """(test_source, abstain_reason).
+
+    Take the fenced block that is actually a test file, not merely the
+    first one. Models routinely quote the buggy code to explain the
+    defect before writing the test, and taking the first block silently
+    yields a two-line fragment that cannot even be collected - which
+    scores as BROKEN and is indistinguishable in the report from a
+    genuinely bad test.
+    """
     stripped = (text or "").strip()
     if stripped.upper().startswith("ABSTAIN"):
         return "", stripped[:300]
-    match = _FENCE.search(stripped)
-    if match:
-        return match.group(1).strip(), ""
+
+    blocks = [b.strip() for b in _FENCE.findall(stripped) if b.strip()]
+    if blocks:
+        tests = [b for b in blocks if _DEF_TEST.search(b)]
+        # Among real candidates prefer the longest; a model that shows a
+        # minimal repro and then the full file should give us the file.
+        chosen = max(tests or blocks, key=len)
+        return chosen, ""
+
     # A bare response with no fence is only usable if it looks like Python.
     if stripped.startswith(("import ", "from ", "def ")):
         return stripped, ""
@@ -203,6 +218,9 @@ def _via_cli(task: Task, prompt: str, effort: str) -> Generated:
         return Generated(task.task_id, backend="cli", abstained=True, reason=abstain)
     if not source:
         return Generated(task.task_id, backend="cli", error="no test block in the response")
+    if not _DEF_TEST.search(source):
+        return Generated(task.task_id, backend="cli",
+                         error="response contained no test function")
     return Generated(task.task_id, test_source=source, backend="cli")
 
 
@@ -236,6 +254,9 @@ def _via_sdk(task: Task, prompt: str, effort: str, client=None) -> Generated:
         return Generated(task.task_id, backend="sdk", abstained=True, reason=abstain)
     if not source:
         return Generated(task.task_id, backend="sdk", error="no test block in the response")
+    if not _DEF_TEST.search(source):
+        return Generated(task.task_id, backend="sdk",
+                         error="response contained no test function")
     return Generated(task.task_id, test_source=source, backend="sdk")
 
 

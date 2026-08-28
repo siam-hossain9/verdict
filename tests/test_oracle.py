@@ -262,3 +262,65 @@ def test_unimportable_project_is_error_not_broken(task: corpus.Task, monkeypatch
 
     assert result.outcome is Outcome.ERROR
     assert "not importable" in result.detail
+
+
+# --- response extraction ---------------------------------------------------
+
+
+def test_extraction_skips_an_explanatory_snippet():
+    """Models quote the buggy code before writing the test.
+
+    Taking the first fenced block yields a fragment that cannot even be
+    collected, which scores BROKEN and is indistinguishable from a
+    genuinely bad test. Six of the first twenty real results hit this.
+    """
+    from verdict.oracle.generate import _extract
+
+    response = (
+        "The bug is here:\n\n"
+        "```python\n"
+        "if _has_binary_buffer(stream):\n"
+        "    stream = MaybeStripAnsi(stream.buffer)\n"
+        "```\n\n"
+        "Here is the test:\n\n"
+        "```python\n"
+        "import click\n\n\n"
+        "def test_borrowed_stdout_not_closed():\n"
+        "    assert click.get_text_stream('stdout') is not None\n"
+        "```\n"
+    )
+    source, abstain = _extract(response)
+
+    assert not abstain
+    assert "def test_borrowed_stdout_not_closed" in source
+    assert "_has_binary_buffer" not in source, "the explanation must not be mistaken for the test"
+
+
+def test_extraction_prefers_the_longest_test_block():
+    from verdict.oracle.generate import _extract
+
+    response = (
+        "```python\ndef test_short():\n    assert True\n```\n"
+        "```python\nimport os\n\n\ndef test_long():\n    assert os.sep\n    assert True\n```\n"
+    )
+    source, _ = _extract(response)
+
+    assert "test_long" in source
+
+
+def test_extraction_still_handles_a_single_block():
+    from verdict.oracle.generate import _extract
+
+    source, abstain = _extract("```python\ndef test_one():\n    assert 1 == 1\n```")
+
+    assert not abstain
+    assert "def test_one" in source
+
+
+def test_abstention_is_still_recognised():
+    from verdict.oracle.generate import _extract
+
+    source, abstain = _extract("ABSTAIN: the report does not say what the output should be")
+
+    assert source == ""
+    assert "ABSTAIN" in abstain
