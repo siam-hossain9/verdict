@@ -23,6 +23,7 @@ successful under any metric that just counts "test ran green."
 from __future__ import annotations
 
 import enum
+import os
 import shutil
 import subprocess
 import sys
@@ -82,6 +83,61 @@ INFRA_FAILURE = (
 )
 
 
+def source_roots(worktree: Path) -> list[str]:
+    """Directories that must be importable for the project to load.
+
+    Most modern Python projects use a src/ layout, and a checked-out
+    worktree is not pip-installed, so nothing is on sys.path. Without
+    this every generated test dies on ImportError and the whole corpus
+    scores BROKEN - a decisive-looking result that is entirely an
+    artefact of the harness.
+    """
+    roots = [str(worktree)]
+    src = worktree / "src"
+    if src.is_dir():
+        roots.insert(0, str(src))
+    return roots
+
+
+def _env_for(worktree: Path) -> dict:
+    env = dict(os.environ)
+    existing = env.get("PYTHONPATH", "")
+    parts = source_roots(worktree) + ([existing] if existing else [])
+    env["PYTHONPATH"] = os.pathsep.join(parts)
+    return env
+
+
+def package_of(task: Task) -> str:
+    """The importable package the task's source lives in."""
+    for rel in task.source_files:
+        parts = [p for p in Path(rel).parts if p not in (".", "src", "lib")]
+        if len(parts) >= 2 and parts[0].isidentifier():
+            return parts[0]
+    return ""
+
+
+def importable(worktree: Path, package: str) -> tuple[bool, str]:
+    """Can the project under test actually be imported here?"""
+    if not package:
+        return True, ""
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", f"import {package}"],
+            cwd=str(worktree),
+            env=_env_for(worktree),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+    except (subprocess.SubprocessError, OSError) as exc:
+        return False, str(exc)[:200]
+    if proc.returncode == 0:
+        return True, ""
+    return False, (proc.stderr or "").strip().splitlines()[-1][:200] if proc.stderr else "import failed"
+
+
 def _run_pytest(worktree: Path, test_rel: str) -> tuple[bool, str, bool]:
     """(passed, output, ran).
 
@@ -93,6 +149,7 @@ def _run_pytest(worktree: Path, test_rel: str) -> tuple[bool, str, bool]:
         proc = subprocess.run(
             [sys.executable, "-m", "pytest", test_rel, "-q", "--no-header", "-p", "no:cacheprovider"],
             cwd=str(worktree),
+            env=_env_for(worktree),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -159,6 +216,13 @@ def validate(task: Task, test_source: str, test_name: str = "test_verdict_witnes
             target = box.tree / test_rel
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(test_source, encoding="utf-8")
+
+            package = package_of(task)
+            ok, detail = importable(box.tree, package)
+            if not ok:
+                return Result(task.task_id, Outcome.ERROR,
+                              f"`{package}` is not importable in the worktree - "
+                              f"environment not prepared: {detail}", test_path=test_rel)
 
             pre_passed, pre_out, pre_ran = _run_pytest(box.tree, test_rel)
             if not pre_ran:

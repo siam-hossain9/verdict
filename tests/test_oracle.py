@@ -10,6 +10,7 @@ with no model in the loop.
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -201,3 +202,63 @@ def test_a_missing_runner_is_detected_from_real_output(task: corpus.Task):
     from verdict.oracle.validate import INFRA_FAILURE
 
     assert any(sig in "ERROR: No module named pytest".lower() for sig in INFRA_FAILURE)
+
+
+# --- environment preparation -----------------------------------------------
+
+
+def test_package_name_is_derived_from_source_paths():
+    from verdict.oracle.validate import package_of
+
+    def make(files):
+        return corpus.Task("t", "r", "b", "f", "s", "", source_files=files)
+
+    assert package_of(make(["src/click/_termui_impl.py"])) == "click"
+    assert package_of(make(["src/attr/_make.py"])) == "attr"
+    assert package_of(make(["requests/models.py"])) == "requests"
+    assert package_of(make(["setup.py"])) == ""
+
+
+def test_src_layout_is_added_to_the_import_path(tmp_path: Path):
+    from verdict.oracle.validate import source_roots
+
+    (tmp_path / "src").mkdir()
+    roots = source_roots(tmp_path)
+
+    assert roots[0].endswith("src"), "a src/ layout must take precedence"
+    assert str(tmp_path) in roots
+
+
+def test_flat_layout_needs_no_src_entry(tmp_path: Path):
+    from verdict.oracle.validate import source_roots
+
+    assert source_roots(tmp_path) == [str(tmp_path)]
+
+
+def test_worktree_shadows_an_installed_copy(task: corpus.Task):
+    """The tree under test must win over site-packages.
+
+    If an installed build shadowed the worktree, every test would execute
+    already-fixed code and the whole corpus would score VACUOUS - a clean,
+    confident, entirely wrong answer.
+    """
+    from verdict.oracle.validate import Sandbox, _env_for
+
+    with Sandbox(task) as box:
+        proc = subprocess.run(
+            [sys.executable, "-c", "import discount; print(discount.__file__)"],
+            cwd=str(box.tree), env=_env_for(box.tree),
+            capture_output=True, text=True,
+        )
+        assert str(box.tree) in proc.stdout, proc.stdout + proc.stderr
+
+
+def test_unimportable_project_is_error_not_broken(task: corpus.Task, monkeypatch):
+    """An unprepared environment must never be reported as a failed test."""
+    from verdict.oracle import validate as validate_mod
+
+    monkeypatch.setattr(validate_mod, "package_of", lambda t: "definitely_not_a_real_package")
+    result = validate_mod.validate(task, "def test_x():\n    assert True\n")
+
+    assert result.outcome is Outcome.ERROR
+    assert "not importable" in result.detail
