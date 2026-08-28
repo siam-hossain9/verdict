@@ -364,3 +364,40 @@ def test_extraction_handles_a_blocked_tool_preamble():
     assert not abstain
     assert "def test_pipepager_raw_mode" in source
     assert "less_flags" not in source
+
+
+def test_repo_test_dependency_is_environment_not_a_bad_test():
+    """attrs' own conftest.py imports hypothesis.
+
+    When that dependency is absent every task in the repo dies at
+    collection and scores BROKEN - a flat 0% that says nothing about
+    oracle generation. All 16 attrs tasks did exactly this.
+    """
+    from verdict.oracle.validate import _repo_dependency_missing
+
+    conftest_failure = (
+        "ImportError while loading conftest 'C:/x/conftest.py'.\n"
+        "conftest.py:5: in <module>\n"
+        "    from hypothesis import HealthCheck\n"
+        "E   ModuleNotFoundError: No module named 'hypothesis'\n"
+    )
+    assert _repo_dependency_missing(conftest_failure)
+
+
+def test_a_bad_import_in_the_generated_test_stays_the_generators_fault():
+    from verdict.oracle.validate import _repo_dependency_missing
+
+    own_failure = (
+        "tests/test_verdict_witness.py:3: in <module>\n"
+        "    import nonexistent_helper\n"
+        "E   ModuleNotFoundError: No module named 'nonexistent_helper'\n"
+    )
+    assert not _repo_dependency_missing(own_failure), (
+        "a generated test importing a module that does not exist is a real failure"
+    )
+
+
+def test_a_normal_assertion_failure_is_not_an_environment_problem():
+    from verdict.oracle.validate import _repo_dependency_missing
+
+    assert not _repo_dependency_missing("FAILED tests/t.py::test_x - assert 1 == 2")

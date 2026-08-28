@@ -138,6 +138,22 @@ def importable(worktree: Path, package: str) -> tuple[bool, str]:
     return False, (proc.stderr or "").strip().splitlines()[-1][:200] if proc.stderr else "import failed"
 
 
+def _repo_dependency_missing(output: str) -> bool:
+    """Is a collection failure the repo's missing test dependency, not the test's?
+
+    A project's own conftest.py routinely imports things the project needs
+    for testing - attrs pulls in hypothesis, for instance. If that import
+    fails, every task in the repo dies at collection and scores BROKEN,
+    producing a flat 0% that says nothing about oracle generation.
+
+    A missing module raised from the generated test IS the generator's
+    fault and stays BROKEN. The distinction is which file raised it.
+    """
+    if "modulenotfounderror" not in output.lower() and "importerror" not in output.lower():
+        return False
+    return "conftest.py" in output
+
+
 def _run_pytest(worktree: Path, test_rel: str) -> tuple[bool, str, bool]:
     """(passed, output, ran).
 
@@ -164,6 +180,8 @@ def _run_pytest(worktree: Path, test_rel: str) -> tuple[bool, str, bool]:
     output = (proc.stdout or "") + (proc.stderr or "")
     lowered = output.lower()
     if any(sig in lowered for sig in INFRA_FAILURE):
+        return False, output[-3000:], False
+    if _repo_dependency_missing(output):
         return False, output[-3000:], False
 
     # Trust the reporter, not the exit status - the same rule the hook uses.
