@@ -221,7 +221,8 @@ def mine(repo: str, out: str, limit: int, since: str) -> int:
     return 0
 
 
-def experiment(corpus_path: str, out: str, limit: int, effort: str) -> int:
+def experiment(corpus_path: str, out: str, limit: int, effort: str, backend: str = "cli",
+               jobs: int = 1) -> int:
     from .oracle import corpus as corpus_mod
     from .oracle import experiment as exp
 
@@ -236,15 +237,33 @@ def experiment(corpus_path: str, out: str, limit: int, effort: str) -> int:
         print("verdict: corpus is empty", file=sys.stderr)
         return 1
 
-    print(f"Running {len(tasks)} task(s) at effort={effort}.")
-    print("Each task generates a test against the pre-fix tree, then runs it before and after the fix."+chr(10))
+    if backend == "cli":
+        from .oracle.generate import claude_binary
+        if not claude_binary():
+            print("verdict: `claude` is not on PATH. Install Claude Code, or use --backend sdk "
+                  "with ANTHROPIC_API_KEY set.", file=sys.stderr)
+            return 1
+
+    cost = "on your Claude Code subscription" if backend == "cli" else "billed per token"
+    print(f"Running {len(tasks)} task(s) at effort={effort}, backend={backend}, jobs={jobs} ({cost}).", flush=True)
+    print("Each task generates a test against the pre-fix tree, then runs it before and after the fix."+chr(10), flush=True)
+
+    # Append as we go. A multi-hour run must not lose everything to an
+    # interruption, and stdout is block-buffered when it is not a tty, so
+    # progress is invisible without an explicit flush.
+    from dataclasses import asdict
+
+    sink = Path(out)
+    sink.parent.mkdir(parents=True, exist_ok=True)
+    sink.write_text("", encoding="utf-8")
 
     def progress(index: int, total: int, record) -> None:
         mark = {"admitted": "+", "vacuous": "~", "broken": "x", "error": "?"}.get(record.outcome, "?")
-        print(f"  [{index:>3}/{total}] {mark} {record.outcome:<9} {record.subject[:58]}")
+        print(f"  [{index:>3}/{total}] {mark} {record.outcome:<9} {record.subject[:58]}", flush=True)
+        with sink.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(asdict(record)) + chr(10))
 
-    report = exp.run(tasks, effort=effort, on_result=progress)
-    report.save(out)
+    report = exp.run(tasks, effort=effort, backend=backend, jobs=jobs, on_result=progress)
     print(report.render())
     print(f"  Full results written to {out}\n")
     return 0
@@ -285,6 +304,10 @@ def main(argv: list[str] | None = None) -> int:
     p_exp.add_argument("--out", default="oracle-results.jsonl")
     p_exp.add_argument("--limit", type=int, default=0)
     p_exp.add_argument("--effort", default="high", choices=["low", "medium", "high", "xhigh", "max"])
+    p_exp.add_argument("--jobs", type=int, default=1,
+                       help="tasks to run concurrently (each is mostly subprocess wait)")
+    p_exp.add_argument("--backend", default="cli", choices=["cli", "sdk"],
+                       help="cli runs on your Claude Code subscription (free); sdk bills API tokens")
 
     args = parser.parse_args(argv)
 
@@ -299,7 +322,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "mine":
         return mine(args.repo, args.out, args.limit, args.since)
     if args.command == "experiment":
-        return experiment(args.corpus, args.out, args.limit, args.effort)
+        return experiment(args.corpus, args.out, args.limit, args.effort, args.backend, args.jobs)
 
     parser.print_help()
     return 0

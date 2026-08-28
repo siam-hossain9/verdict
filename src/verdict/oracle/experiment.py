@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -110,11 +111,11 @@ class Report:
         )
 
 
-def run_one(task: Task, client=None, effort: str = "high") -> Record:
+def run_one(task: Task, client=None, effort: str = "high", backend: str = "cli") -> Record:
     """Generate a witness for one task and classify it."""
     try:
         with Sandbox(task) as box:
-            produced = gen.generate(task, box.tree, client=client, effort=effort)
+            produced = gen.generate(task, box.tree, client=client, effort=effort, backend=backend)
 
             if produced.abstained:
                 return Record(task.task_id, task.subject, Outcome.ERROR.value,
@@ -139,11 +140,40 @@ def run_one(task: Task, client=None, effort: str = "high") -> Record:
     )
 
 
-def run(tasks: list[Task], client=None, effort: str = "high", on_result=None) -> Report:
+def run(tasks: list[Task], client=None, effort: str = "high", backend: str = "cli",
+        jobs: int = 1, on_result=None) -> Report:
+    """Run the corpus, optionally with `jobs` tasks in flight at once.
+
+    Each task is almost entirely subprocess wait - a model call, then two
+    pytest runs - so threads are the right tool and the speedup is close
+    to linear until the provider rate-limits you.
+    """
     report = Report()
-    for index, task in enumerate(tasks, 1):
-        record = run_one(task, client=client, effort=effort)
-        report.records.append(record)
-        if on_result:
-            on_result(index, len(tasks), record)
+    total = len(tasks)
+
+    if jobs <= 1:
+        for index, task in enumerate(tasks, 1):
+            record = run_one(task, client=client, effort=effort, backend=backend)
+            report.records.append(record)
+            if on_result:
+                on_result(index, total, record)
+        return report
+
+    done = 0
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        futures = {
+            pool.submit(run_one, task, client, effort, backend): task
+            for task in tasks
+        }
+        for future in as_completed(futures):
+            task = futures[future]
+            try:
+                record = future.result()
+            except Exception as exc:  # noqa: BLE001 - one task must not sink the run
+                record = Record(task.task_id, task.subject, Outcome.ERROR.value,
+                                error=str(exc)[:300], detail="task raised")
+            report.records.append(record)
+            done += 1
+            if on_result:
+                on_result(done, total, record)
     return report

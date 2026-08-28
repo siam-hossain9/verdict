@@ -12,18 +12,39 @@ confidently is worth more as an abstention than as a guess: the number
 this experiment is measuring is how often a *real* witness appears, and
 padding it with plausible-looking tests that pass everywhere would be
 the same self-deception the whole project exists to prevent.
+
+Two backends produce identical prompts:
+
+    cli  shells out to the `claude` binary in headless mode. Runs on an
+         existing Claude Code subscription, so the experiment costs
+         nothing beyond what you already pay. This is the default.
+    sdk  the anthropic SDK, billed per token. Use it for reproducible
+         runs pinned to an exact model.
 """
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 from .corpus import Task
 
 MODEL = "claude-opus-5"
+CLI_MODEL = "opus"
 MAX_SOURCE_CHARS = 60_000
+CLI_TIMEOUT = 900  # observed ~275s for one call; concurrency makes it slower
+
+# Nothing may be reachable except the prompt. The sandbox already hides
+# the fix, but a generator that goes exploring is also slow and
+# irreproducible, and it would no longer match the sdk backend.
+CLI_DISALLOWED = (
+    "Bash,Edit,Write,Read,Glob,Grep,WebSearch,WebFetch,Task,NotebookEdit,TodoWrite"
+)
 
 SYSTEM = """\
 You write a single failing regression test from a bug report.
@@ -77,6 +98,7 @@ class Generated:
     abstained: bool = False
     reason: str = ""
     error: str = ""
+    backend: str = ""
 
     @property
     def usable(self) -> bool:
@@ -125,16 +147,73 @@ def _extract(text: str) -> tuple[str, str]:
     return "", ""
 
 
-def generate(task: Task, tree: Path, client=None, effort: str = "high") -> Generated:
-    """Ask Claude for a witness test. Requires the `oracle` extra."""
+def claude_binary() -> str | None:
+    return os.environ.get("VERDICT_CLAUDE_BIN") or shutil.which("claude")
+
+
+# --- backends --------------------------------------------------------------
+
+
+def _via_cli(task: Task, prompt: str, effort: str) -> Generated:
+    """Headless `claude -p`, running on an existing subscription.
+
+    Deliberately does NOT pass --bare: that flag restricts authentication
+    to ANTHROPIC_API_KEY and would defeat the entire point of this
+    backend, which is to spend no metered credits.
+    """
+    binary = claude_binary()
+    if not binary:
+        return Generated(task.task_id, backend="cli",
+                         error="`claude` not found on PATH - install Claude Code or use --backend sdk")
+
+    # Run somewhere inert so no CLAUDE.md or repo file is auto-discovered.
+    workdir = tempfile.mkdtemp(prefix="verdict-cli-")
+    cmd = [
+        binary, "-p",
+        "--output-format", "text",
+        "--system-prompt", SYSTEM,
+        "--model", CLI_MODEL,
+        "--effort", effort,
+        "--disallowed-tools", CLI_DISALLOWED,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=prompt,
+            cwd=workdir,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=CLI_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return Generated(task.task_id, backend="cli", error=f"claude timed out after {CLI_TIMEOUT}s")
+    except OSError as exc:
+        return Generated(task.task_id, backend="cli", error=f"could not run claude: {exc}"[:300])
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[:300]
+        return Generated(task.task_id, backend="cli", error=f"claude exited {proc.returncode}: {detail}")
+
+    source, abstain = _extract(proc.stdout)
+    if abstain:
+        return Generated(task.task_id, backend="cli", abstained=True, reason=abstain)
+    if not source:
+        return Generated(task.task_id, backend="cli", error="no test block in the response")
+    return Generated(task.task_id, test_source=source, backend="cli")
+
+
+def _via_sdk(task: Task, prompt: str, effort: str, client=None) -> Generated:
     try:
         import anthropic
     except ImportError:
-        return Generated(task.task_id, error="anthropic SDK not installed - pip install 'verdict-hook[oracle]'")
+        return Generated(task.task_id, backend="sdk",
+                         error="anthropic SDK not installed - pip install 'verdict-hook[oracle]'")
 
     client = client or anthropic.Anthropic()
-    sources = build_context(tree, task)
-
     try:
         response = client.messages.create(
             model=MODEL,
@@ -142,20 +221,28 @@ def generate(task: Task, tree: Path, client=None, effort: str = "high") -> Gener
             system=SYSTEM,
             thinking={"type": "adaptive"},
             output_config={"effort": effort},
-            messages=[{"role": "user", "content": USER.format(statement=task.statement, sources=sources)}],
+            messages=[{"role": "user", "content": prompt}],
         )
     except Exception as exc:  # noqa: BLE001 - one failed task must not stop the run
-        return Generated(task.task_id, error=f"{type(exc).__name__}: {exc}"[:300])
+        return Generated(task.task_id, backend="sdk", error=f"{type(exc).__name__}: {exc}"[:300])
 
     if response.stop_reason == "refusal":
         detail = getattr(response.stop_details, "category", None)
-        return Generated(task.task_id, abstained=True, reason=f"model refused ({detail})")
+        return Generated(task.task_id, backend="sdk", abstained=True, reason=f"model refused ({detail})")
 
     text = "".join(b.text for b in response.content if b.type == "text")
     source, abstain = _extract(text)
-
     if abstain:
-        return Generated(task.task_id, abstained=True, reason=abstain)
+        return Generated(task.task_id, backend="sdk", abstained=True, reason=abstain)
     if not source:
-        return Generated(task.task_id, error="no test block in the response")
-    return Generated(task.task_id, test_source=source)
+        return Generated(task.task_id, backend="sdk", error="no test block in the response")
+    return Generated(task.task_id, test_source=source, backend="sdk")
+
+
+def generate(task: Task, tree: Path, client=None, effort: str = "high",
+             backend: str = "cli") -> Generated:
+    """Ask for a witness test. Both backends receive an identical prompt."""
+    prompt = USER.format(statement=task.statement, sources=build_context(tree, task))
+    if backend == "sdk" or client is not None:
+        return _via_sdk(task, prompt, effort, client=client)
+    return _via_cli(task, prompt, effort)

@@ -27,12 +27,19 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
 from .corpus import Task
 
 RUN_TIMEOUT = 180
+
+# `git worktree add/remove` takes a repository-level lock, so concurrent
+# calls against the same repo can fail. Generation is the slow part and
+# runs unlocked; these operations take milliseconds, so serializing them
+# costs nothing.
+_WORKTREE_LOCK = threading.Lock()
 
 
 class Outcome(enum.Enum):
@@ -126,14 +133,16 @@ class Sandbox:
         self.tree = self.root / "tree"
 
     def __enter__(self) -> Sandbox:
-        result = _git(self.task.repo, "worktree", "add", "--detach", str(self.tree), self.task.base)
+        with _WORKTREE_LOCK:
+            result = _git(self.task.repo, "worktree", "add", "--detach", str(self.tree), self.task.base)
         if result.returncode != 0:
             shutil.rmtree(self.root, ignore_errors=True)
             raise RuntimeError(f"worktree failed: {result.stderr.strip()[:300]}")
         return self
 
     def __exit__(self, *exc) -> None:
-        _git(self.task.repo, "worktree", "remove", "--force", str(self.tree))
+        with _WORKTREE_LOCK:
+            _git(self.task.repo, "worktree", "remove", "--force", str(self.tree))
         shutil.rmtree(self.root, ignore_errors=True)
 
     def apply_fix(self) -> bool:
