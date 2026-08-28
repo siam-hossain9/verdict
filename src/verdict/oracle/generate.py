@@ -47,6 +47,11 @@ CLI_DISALLOWED = (
 )
 
 SYSTEM = """\
+You have NO tools. There is no filesystem, no shell, and no way to run \
+anything. Do not attempt to write a file, create a test file, or execute \
+code - those attempts are blocked and waste the turn. Your entire answer is \
+the text you return.
+
 You write a single failing regression test from a bug report.
 
 You are given a bug report and the source code AS IT IS NOW - which is to \
@@ -99,6 +104,7 @@ class Generated:
     reason: str = ""
     error: str = ""
     backend: str = ""
+    raw: str = ""  # kept only when extraction failed, so it can be diagnosed
 
     @property
     def usable(self) -> bool:
@@ -217,10 +223,11 @@ def _via_cli(task: Task, prompt: str, effort: str) -> Generated:
     if abstain:
         return Generated(task.task_id, backend="cli", abstained=True, reason=abstain)
     if not source:
-        return Generated(task.task_id, backend="cli", error="no test block in the response")
+        return Generated(task.task_id, backend="cli", error="no test block in the response",
+                         raw=proc.stdout[:6000])
     if not _DEF_TEST.search(source):
         return Generated(task.task_id, backend="cli",
-                         error="response contained no test function")
+                         error="response contained no test function", raw=proc.stdout[:6000])
     return Generated(task.task_id, test_source=source, backend="cli")
 
 
@@ -253,10 +260,11 @@ def _via_sdk(task: Task, prompt: str, effort: str, client=None) -> Generated:
     if abstain:
         return Generated(task.task_id, backend="sdk", abstained=True, reason=abstain)
     if not source:
-        return Generated(task.task_id, backend="sdk", error="no test block in the response")
+        return Generated(task.task_id, backend="sdk", error="no test block in the response",
+                         raw=text[:6000])
     if not _DEF_TEST.search(source):
         return Generated(task.task_id, backend="sdk",
-                         error="response contained no test function")
+                         error="response contained no test function", raw=text[:6000])
     return Generated(task.task_id, test_source=source, backend="sdk")
 
 

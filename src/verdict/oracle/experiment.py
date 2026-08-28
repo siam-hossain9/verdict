@@ -43,6 +43,7 @@ class Record:
     abstain_reason: str = ""
     error: str = ""
     test_source: str = ""
+    raw: str = ""
 
 
 @dataclass
@@ -123,7 +124,8 @@ def run_one(task: Task, client=None, effort: str = "high", backend: str = "cli")
                               detail="generator declined")
             if produced.error:
                 return Record(task.task_id, task.subject, Outcome.ERROR.value,
-                              error=produced.error, detail="generation failed")
+                              error=produced.error, detail="generation failed",
+                              raw=produced.raw)
     except (RuntimeError, OSError) as exc:
         return Record(task.task_id, task.subject, Outcome.ERROR.value,
                       error=str(exc)[:300], detail="sandbox failed")

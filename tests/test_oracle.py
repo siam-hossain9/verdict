@@ -324,3 +324,43 @@ def test_abstention_is_still_recognised():
 
     assert source == ""
     assert "ABSTAIN" in abstain
+
+
+def test_system_prompt_forbids_tool_use():
+    """Claude Code presents tools even when they are all disallowed.
+
+    Left to itself the model tries to Write the test file, gets blocked,
+    and narrates the block instead of answering - non-deterministically,
+    so a third of tasks errored for a reason unrelated to the question
+    being measured.
+    """
+    from verdict.oracle.generate import SYSTEM
+
+    lowered = SYSTEM.lower()
+    assert "no tools" in lowered
+    assert "do not attempt to write a file" in lowered
+
+
+def test_extraction_handles_a_blocked_tool_preamble():
+    """The real shape that broke the run."""
+    from verdict.oracle.generate import _extract
+
+    response = (
+        "I've prepared the regression test but the environment is blocking the "
+        "file write pending your approval.\n\n## The test\n\n"
+        "```python\n"
+        '"""Regression test."""\n'
+        "import click\n\n\n"
+        "def test_pipepager_raw_mode():\n"
+        "    assert click is not None\n"
+        "```\n\n"
+        "Notes:\n\n"
+        "```python\n"
+        "less_flags = f\"{os.environ.get('LESS', '')}\"\n"
+        "```\n"
+    )
+    source, abstain = _extract(response)
+
+    assert not abstain
+    assert "def test_pipepager_raw_mode" in source
+    assert "less_flags" not in source
