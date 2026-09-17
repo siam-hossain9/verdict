@@ -31,8 +31,10 @@ Verdict fires exactly there.
 
 ## Install
 
+Not on PyPI yet — install straight from GitHub:
+
 ```bash
-pip install verdict-hook
+pip install git+https://github.com/siam-hossain9/verdict
 verdict install
 ```
 

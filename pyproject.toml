@@ -26,7 +26,8 @@ oracle = ["anthropic>=1.0"]
 verdict = "verdict.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/verdict-hook/verdict"
+Homepage = "https://github.com/siam-hossain9/verdict"
+Issues = "https://github.com/siam-hossain9/verdict/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/verdict"]
